@@ -1,6 +1,8 @@
+#include <fstream>
 #include <functional>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <queue>
 #include <set>
 #include <string>
@@ -13,7 +15,8 @@ using Mapa = std::vector<std::string>;
 const int SALIDA = 10;
 
 // Simbolos del mapa:
-// # pared   . paso   % pared falsa   N nota   K llave   Y enemigo
+// # pared   . paso   % pared falsa   N nota   K llave
+// Y enemigo horizontal   V enemigo vertical
 // 1-9 puerta hacia ese nivel   X salida de la nave
 struct Pos {
     int f, c;
@@ -31,43 +34,105 @@ public:
     }
 };
 
+// Clase base de los enemigos
 class Enemigo {
+protected:
     Pos pos;
-    int dir = 1;  // patrulla horizontal
+    int dir = 1;
 public:
     Enemigo(Pos p) : pos(p) {}
+    virtual ~Enemigo() = default;  // destructor virtual
     Pos getPos() const { return pos; }
-    void patrullar(const Mapa& m) {
+    virtual void patrullar(const Mapa& m) = 0;  // cada hijo la redefine
+    virtual char simbolo() const = 0;
+};
+
+// Herencia: patrulla de izquierda a derecha
+class EnemigoHorizontal : public Enemigo {
+public:
+    EnemigoHorizontal(Pos p) : Enemigo(p) {}
+    void patrullar(const Mapa& m) override {
         if (m[pos.f][pos.c + dir] != '.') dir = -dir;
         if (m[pos.f][pos.c + dir] == '.') pos.c += dir;
     }
+    char simbolo() const override { return 'Y'; }
+};
+
+// Herencia: patrulla de arriba a abajo
+class EnemigoVertical : public Enemigo {
+public:
+    EnemigoVertical(Pos p) : Enemigo(p) {}
+    void patrullar(const Mapa& m) override {
+        if (m[pos.f + dir][pos.c] != '.') dir = -dir;
+        if (m[pos.f + dir][pos.c] == '.') pos.f += dir;
+    }
+    char simbolo() const override { return 'V'; }
 };
 
 class Jugador {
-public:
+private:
     Pos pos{1, 1};
     // Tabla hash con las llaves recogidas (se guarda el numero del nivel)
     std::unordered_set<int> llaves;
+public:
+    Jugador() = default;
+    Pos getPos() const { return pos; }
+    void setPos(Pos p) { pos = p; }
+    void agregarLlave(int nivel) { llaves.insert(nivel); }
+    bool tieneLlave(int nivel) const { return llaves.count(nivel) > 0; }
+    std::size_t numLlaves() const { return llaves.size(); }
 };
 
 class Nivel {
-public:
+private:
     Mapa mapa;
-    std::vector<Enemigo> enemigos;
-
+    // Punteros de la clase base (polimorfismo)
+    std::vector<std::shared_ptr<Enemigo>> enemigos;
+public:
     Nivel() = default;
     Nivel(Mapa m) : mapa(m) {}
 
+    const Mapa& getMapa() const { return mapa; }
+    char celda(Pos p) const { return mapa[p.f][p.c]; }
+    void vaciar(Pos p) { mapa[p.f][p.c] = '.'; }
+
     // Copia del nivel con los enemigos en su posicion inicial
     Nivel cargar() const {
-        Nivel copia = *this;
+        Nivel copia(mapa);
         for (int f = 0; f < 15; ++f)
-            for (int c = 0; c < 15; ++c)
-                if (copia.mapa[f][c] == 'Y') {
-                    copia.enemigos.push_back(Enemigo({f, c}));
-                    copia.mapa[f][c] = '.';
-                }
+            for (int c = 0; c < 15; ++c) {
+                char x = mapa[f][c];
+                if (x == 'Y')
+                    copia.enemigos.push_back(std::make_shared<EnemigoHorizontal>(Pos{f, c}));
+                else if (x == 'V')
+                    copia.enemigos.push_back(std::make_shared<EnemigoVertical>(Pos{f, c}));
+                else
+                    continue;
+                copia.mapa[f][c] = '.';
+            }
         return copia;
+    }
+
+    bool hayEnemigoEn(Pos p) const {
+        for (const auto& e : enemigos)
+            if (e->getPos() == p) return true;
+        return false;
+    }
+
+    // Mueve a los enemigos; regresa true si alguno se cruza con el jugador
+    bool moverEnemigos(Pos antes, Pos ahora) {
+        bool cruce = false;
+        for (auto& e : enemigos) {
+            Pos previa = e->getPos();
+            e->patrullar(mapa);  // se ejecuta la version de cada hijo
+            if (e->getPos() == antes && previa == ahora) cruce = true;
+        }
+        return cruce;
+    }
+
+    void dibujarEnemigos(Mapa& vista) const {
+        for (const auto& e : enemigos)
+            vista[e->getPos().f][e->getPos().c] = e->simbolo();
     }
 };
 
@@ -94,7 +159,7 @@ class Juego {
     Pos junto(int origen) const {
         for (int f = 0; f < 15; ++f)
             for (int c = 0; c < 15; ++c)
-                if (actual.mapa[f][c] == '0' + origen)
+                if (actual.getMapa()[f][c] == '0' + origen)
                     return {f, c == 0 ? 1 : 13};
         return {1, 1};
     }
@@ -103,13 +168,13 @@ class Juego {
         numNivel = destino;
         actual = originales.at(destino).cargar();
         inicio = origen ? junto(origen) : Pos{1, 1};
-        jugador.pos = inicio;
+        jugador.setPos(inicio);
         desbloqueados.insert(destino);
     }
 
     void reiniciar() {
         actual = originales.at(numNivel).cargar();
-        jugador.pos = inicio;
+        jugador.setPos(inicio);
     }
 
     void usarPuerta(int destino) {
@@ -131,7 +196,7 @@ class Juego {
         auto it = candados.find({numNivel, destino});
         if (it != candados.end()) {
             const Candado& k = it->second;
-            if (k.llave && !jugador.llaves.count(k.llave)) {
+            if (k.llave && !jugador.tieneLlave(k.llave)) {
                 std::cout << "Cerrada. Necesitas la llave del nivel " << k.llave << ".\n";
                 return;
             }
@@ -153,14 +218,8 @@ class Juego {
         }
     }
 
-    bool atrapado() const {
-        for (const Enemigo& e : actual.enemigos)
-            if (e.getPos() == jugador.pos) return true;
-        return false;
-    }
-
     void mostrar() const {
-        Mapa vista = actual.mapa;
+        Mapa vista = actual.getMapa();
         std::string puertas;
         for (int f = 0; f < 15; ++f)
             for (int c = 0; c < 15; ++c) {
@@ -176,10 +235,10 @@ class Juego {
                             " en fila " + std::to_string(f) + "   ";
                 }
             }
-        for (const Enemigo& e : actual.enemigos) vista[e.getPos().f][e.getPos().c] = 'Y';
-        vista[jugador.pos.f][jugador.pos.c] = 'P';
+        actual.dibujarEnemigos(vista);
+        vista[jugador.getPos().f][jugador.getPos().c] = 'P';
 
-        std::cout << "\n=== NIVEL " << numNivel << " === Llaves: " << jugador.llaves.size() << '\n';
+        std::cout << "\n=== NIVEL " << numNivel << " === Llaves: " << jugador.numLlaves() << '\n';
         for (const std::string& fila : vista) {
             for (char x : fila) std::cout << x << ' ';
             std::cout << '\n';
@@ -189,7 +248,7 @@ class Juego {
     }
 
     void mover(char tecla) {
-        Pos n = jugador.pos;
+        Pos n = jugador.getPos();
         if (tecla == 'w') --n.f;
         else if (tecla == 's') ++n.f;
         else if (tecla == 'a') --n.c;
@@ -197,7 +256,7 @@ class Juego {
         else return;
 
         if (n.f < 0 || n.f >= 15 || n.c < 0 || n.c >= 15) return;
-        char casilla = actual.mapa[n.f][n.c];
+        char casilla = actual.celda(n);
         if (casilla == '#') return;
 
         if (casilla == 'X' || (casilla >= '1' && casilla <= '9')) {
@@ -207,27 +266,22 @@ class Juego {
             return;  // si no se abre, no gastas turno
         }
 
-        Pos antes = jugador.pos;
-        jugador.pos = n;
+        Pos antes = jugador.getPos();
+        jugador.setPos(n);
         ++pasos;
-        bool choque = atrapado();
+        bool choque = actual.hayEnemigoEn(n);
 
         if (casilla == 'N') std::cout << "\nNOTA: " << notas[numNivel] << '\n';
         if (casilla == 'K') {
-            jugador.llaves.insert(numNivel);
-            originales[numNivel].mapa[n.f][n.c] = '.';  // no reaparece
-            actual.mapa[n.f][n.c] = '.';
+            jugador.agregarLlave(numNivel);
+            originales[numNivel].vaciar(n);  // no reaparece
+            actual.vaciar(n);
             std::cout << "\nRecogiste una llave.\n";
         }
 
         // Un paso del jugador = un paso de cada enemigo
-        for (Enemigo& e : actual.enemigos) {
-            Pos previa = e.getPos();
-            e.patrullar(actual.mapa);
-            // Tambien cuenta si se cruzan de frente
-            if (e.getPos() == antes && previa == jugador.pos) choque = true;
-        }
-        if (choque || atrapado()) {
+        if (actual.moverEnemigos(antes, n)) choque = true;
+        if (choque || actual.hayEnemigoEn(n)) {
             std::cout << "\nTe atraparon! Se reinicia el nivel.\n";
             reiniciar();
         }
@@ -303,7 +357,7 @@ void Juego::crearNiveles() {
         "#.............3",
         "#.###########.#",
         "#......Y......#",
-        "###.#######.###",
+        "###.#######V###",
         "#.............2",
         "#######.#######",
         "#......Y......#",
@@ -339,7 +393,7 @@ void Juego::crearNiveles() {
         "#......N......#",
         "#.###########.#",
         "#......Y......#",
-        "###.#######.###",
+        "###V#######.###",
         "#.............#",
         "#######.#######",
         "#......Y......#",
@@ -393,7 +447,7 @@ void Juego::crearNiveles() {
         "#.............#",
         "#.###########.#",
         "#......N......#",
-        "###.#######.###",
+        "###.#######V###",
         "#......Y......#",
         "#######.#######",
         "#......Y......#",
@@ -439,15 +493,52 @@ void Juego::crearNiveles() {
     });
 }
 
-// Ranking de puntajes con un MONTICULO binario minimo
+// Ranking de puntajes con un MONTICULO binario minimo,
+// guardado en un archivo binario (.dat)
 class Ranking {
+private:
+    // Registro de tamano fijo, sin punteros
+    struct Registro {
+        char nombre[20];
+        int pasos;
+    };
     using Puntaje = std::pair<int, std::string>;  // {pasos, nombre}
     // std::greater deja en la cima al de menos pasos
     std::priority_queue<Puntaje, std::vector<Puntaje>,
                         std::greater<Puntaje>> monticulo;
+    const std::string archivo = "ranking.dat";
+
+    void cargar() {
+        std::ifstream in(archivo, std::ios::binary);
+        if (!in.is_open()) return;  // primera vez: aun no existe
+        Registro r;
+        while (in.read(reinterpret_cast<char*>(&r), sizeof(r))) {
+            r.nombre[19] = '\0';
+            monticulo.push({r.pasos, r.nombre});
+        }
+        in.close();
+    }
+
+    void guardar(const Registro& r) const {
+        std::ofstream out(archivo, std::ios::binary | std::ios::app);
+        if (!out.is_open()) {
+            std::cout << "No se pudo abrir " << archivo << '\n';
+            return;
+        }
+        out.write(reinterpret_cast<const char*>(&r), sizeof(r));
+        out.close();
+        if (out.fail()) std::cout << "Error al guardar " << archivo << '\n';
+    }
+
 public:
+    Ranking() { cargar(); }
+
     void agregar(const std::string& nombre, int pasos) {
-        monticulo.push({pasos, nombre});
+        Registro r{};  // todo en ceros
+        nombre.copy(r.nombre, sizeof(r.nombre) - 1);
+        r.pasos = pasos;
+        monticulo.push({pasos, r.nombre});
+        guardar(r);
     }
 
     void mostrar() const {
